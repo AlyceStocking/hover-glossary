@@ -31,11 +31,25 @@ function displayTerm(input) {
 
 const WORD_CHAR =
   /[\p{L}\p{N}\p{M}\u2019\u02bc'\u05f3\u30fb\u30fc\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]/u;
+const CONNECTOR = /[-_.－＿．]/u;
+const IDENTIFIER = /[\p{Script=Latin}\p{N}\p{M}_＿]/u;
 
 
 function isWordChar(ch) {
   if (typeof ch !== 'string' || ch.length === 0) return false;
   return WORD_CHAR.test(ch);
+}
+
+// 句末的点不是词的一部分；GLM-5.3-Flash 中的点与连字符可以直接悬停。
+function isTokenCharAt(text, i) {
+  return isWordChar(text[i]) || (CONNECTOR.test(text[i]) && isWordChar(text[i - 1]) && isWordChar(text[i + 1]));
+}
+
+// 在原文上检查两端，窗口边沿不等于词边界。汉字仍能紧邻英文术语。
+function cutsIdentifier(text, edge, step) {
+  if (!IDENTIFIER.test(text[edge])) return false;
+  const next = text[edge + step] ?? '';
+  return IDENTIFIER.test(next) || (CONNECTOR.test(next) && IDENTIFIER.test(text[edge + 2 * step] ?? ''));
 }
 
 
@@ -48,13 +62,13 @@ function tokenAt(text, cursor) {
   if (i >= text.length) {
     if (i > 0 && isWordChar(text[i - 1])) i -= 1;
     else return null;
-  } else if (!isWordChar(text[i])) {
+  } else if (!isTokenCharAt(text, i)) {
     return null;
   }
   let start = i;
   let end = i + 1;
-  while (start > 0 && isWordChar(text[start - 1])) start -= 1;
-  while (end < text.length && isWordChar(text[end])) end += 1;
+  while (start > 0 && isTokenCharAt(text, start - 1)) start -= 1;
+  while (end < text.length && isTokenCharAt(text, end)) end += 1;
   return { term: text.slice(start, end), start, end };
 }
 
@@ -151,95 +165,42 @@ class Lexicon {
 
   
   lookupAt(text, cursor, opts = {}) {
-    const window = Math.min(
-      Number.isFinite(opts.window) ? opts.window : 16,
-      this.maxKeyLength > 0 ? this.maxKeyLength : 16,
-    );
-    let hit = tokenAt(text, cursor);
-    // 光标没有落在词里时的两种情形:
-    //  1) 紧跟在某个词右边的空白 -> 锚定该词, 面板保留用户刚看过的那个词;
-    //  2) 被空白围住的纯空白位置 -> 向右跳到下一个词, 不越过它去猜左边的词;
-    //  3) 其它非词字符 (标点) 且左侧紧邻词 -> 同样锚定左侧的词。
-    if (!hit) {
-      const pos = Math.max(0, Math.min(text.length, Math.trunc(cursor || 0)));
-      const prev = pos > 0 ? text[pos - 1] : '';
-      const staysLeft = (prev === ' ' || prev === '\t' || !isWordChar(text[pos] === undefined ? '' : text[pos])) && isWordChar(prev);
-      if (staysLeft) {
-        const left = tokenAt(text, pos - 1);
-        if (left) hit = left;
-      }
-      if (!hit) {
-        let next = pos;
-        while (next < text.length && !isWordChar(text[next])) next += 1;
-        if (next < text.length) return this.lookupAt(text, next, opts);
-      }
-    }
-    const tokenStart = hit ? Math.min(hit.start, Math.max(0, Math.min(text.length, Math.trunc(cursor || 0)))) : 0;
-    const tokenEnd = hit ? hit.end : 0;
-    const anchored = hit !== null && hit !== undefined;
-    // 扫描起点候选: 从光标所在 token 的首字符一直到光标本身。
-    // 向左回溯是必要的 —— CJK 表格文字整段成一个 token, 光标压在 "世" 上时
-    // 命中的应当是 "世卫组织" (从 "世" 开始), 而光标压在 "界" 上时应当
-    // 仍能命中 "世界卫生组织" (从 "世" 开始)。
-    // 不越过 token 首字符, 因此不会吞进前一个独立 token 的字。
-    const starts = [];
-    if (anchored) {
-      const cursorPos = Math.max(0, Math.min(text.length, Math.trunc(cursor || 0)));
-      for (let s = tokenStart; s <= cursorPos; s += 1) starts.push(s);
-    }
-    if (starts.length === 0) {
-      starts.push(Math.max(0, Math.min(text.length, Math.trunc(cursor || 0))));
-    }
-    const cursorPos = anchored ? Math.max(0, Math.min(text.length, Math.trunc(cursor || 0))) : starts[0];
-    const candidates = [];
-    for (const start of starts) {
-      // 每个起点最多向右读 "最长登记词" 个字符; 但光标所在 token 必须被读完,
-      // 否则 "世界卫生组织发布报告" 这类长 token 的内部词会被截断。
-      const stop = Math.min(text.length, Math.max(anchored && start === tokenStart ? tokenEnd : 0, start + Math.max(1, window)));
-      let sawWordChar = false;
-      for (let end = start + 1; end <= stop; end += 1) {
-        const ch = text[end - 1];
-        if (isWordChar(ch)) {
-          sawWordChar = true;
-          // 候选必须覆盖光标, 否则只是光标左侧的碎片
-          if (end > cursorPos) {
-            candidates.push({ key: normalize(text.slice(start, end)), start, end });
-          }
-          continue;
-        }
-        if (sawWordChar && (ch === ' ' || ch === '\t') && end < text.length && isWordChar(text[end])) continue;
-        break;
+    const limit = Number.isFinite(opts.window) ? Math.max(1, Math.trunc(opts.window)) : this.maxKeyLength;
+    const span = Math.min(limit, this.maxKeyLength, text.length);
+    const pos = Math.max(0, Math.min(text.length, Math.trunc(cursor || 0)));
+    let at = pos;
+    // 词尾光标归左侧；其它空白只在附近寻找下一个词。
+    if (!isTokenCharAt(text, at)) {
+      if (isWordChar(text[at - 1])) at--;
+      else {
+        const stop = Math.min(text.length, at + span);
+        while (at < stop && !isWordChar(text[at])) at++;
+        if (at === stop) return { term: '', key: '', start: pos, end: pos, entries: [] };
       }
     }
 
-    // 最长优先
-    candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
-    for (const candidate of candidates) {
-      const list = this.entries.get(candidate.key);
-      if (list && list.length > 0) {
-        // 拉丁词必须完整匹配: WHO 不应命中 WHOLE, API 不应命中 RAPID。
-        // 汉字没有这种边界, 仍允许在连续正文中寻找已登记的多字词。
-        const latin = /[\p{Script=Latin}\p{N}_]/u;
-        if (latin.test(text[candidate.start]) && candidate.start > 0 && latin.test(text[candidate.start - 1])) continue;
-        if (latin.test(text[candidate.end - 1]) && candidate.end < text.length && latin.test(text[candidate.end])) continue;
-        return {
-          term: text.slice(candidate.start, candidate.end),
-          key: candidate.key,
-          start: candidate.start,
-          end: candidate.end,
-          entries: list.map((e) => ({ ...e, tags: e.tags ? e.tags.slice() : [] })),
-        };
+    // 连续中文可能整段都是一个 token。只取光标两侧各 span - 1 个字符，
+    // 且候选起点不能向左越过空格，因此英文短语仅从首词触发。
+    const base = Math.max(0, at - span + 1);
+    const hit = tokenAt(text.slice(base, at + span), at - base);
+    if (!hit) return { term: '', key: '', start: pos, end: pos, entries: [] };
+    for (let length = span; length > 0; length--) {
+      const first = Math.max(base + hit.start, at - length + 1);
+      const last = Math.min(at, text.length - length);
+      for (let start = first; start <= last; start++) {
+        const end = start + length;
+        if (!isWordChar(text[start]) || !isWordChar(text[end - 1])) continue;
+        if (cutsIdentifier(text, start, -1) || cutsIdentifier(text, end - 1, 1)) continue;
+        const term = text.slice(start, end);
+        if (/[\r\n]/.test(term)) continue;
+        const key = normalize(term);
+        const list = this.entries.get(key);
+        if (list?.length) {
+          return { term, key, start, end, entries: list.map(e => ({ ...e, tags: e.tags.slice() })) };
+        }
       }
     }
-    // 兜底: 光标所在词整体
-    if (hit) {
-      const key = normalize(hit.term);
-      const list = this.entries.get(key);
-      if (list && list.length > 0) {
-        return { term: hit.term, key, start: hit.start, end: hit.end, entries: list.map((e) => ({ ...e })) };
-      }
-    }
-    return { term: hit ? hit.term : '', key: '', start: cursorPos, end: cursorPos, entries: [] };
+    return { term: hit.term, key: '', start: pos, end: pos, entries: [] };
   }
 
   

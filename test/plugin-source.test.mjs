@@ -274,6 +274,7 @@ test('用例11: 真实对话文本下 Host 与 Client 逐光标一致', () => {
  */
 function runHoverOnce(options) {
   const listeners = { mousemove: [], mouseleave: [], scroll: [], blur: [] };
+  let pointReads = 0;
   if (options.element && !options.outside) {
     options.element.parentElement = { getAttribute: name => name === 'data-chat-flow-kind' ? 'user' : null };
   }
@@ -284,9 +285,16 @@ function runHoverOnce(options) {
     removeEventListener(type, fn) {
       if (listeners[type]) listeners[type] = listeners[type].filter((f) => f !== fn);
     },
-    elementFromPoint: () => options.element,
+    elementFromPoint() { pointReads++; return options.element; },
     caretRangeFromPoint: () => ({ startContainer: options.node, startOffset: options.offset }),
-    createRange: () => ({setStart() {}, setEnd() {}, getClientRects: () => options.blank ? [] : [{left: 90,right: 110,top:90,bottom:110}]}),
+    createRange: () => ({
+      setStart(_node, at) { this.at = at; },
+      setEnd() {},
+      getClientRects() {
+        if (options.blank || (options.glyph !== undefined && this.at !== options.glyph)) return [];
+        return [{ left: 90, right: 110, top: 90, bottom: 110 }];
+      },
+    }),
     body: {},
     documentElement: {},
   };
@@ -400,8 +408,8 @@ function runHoverOnce(options) {
     console: { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push('ERR ' + a.join(' ')) },
     document: doc,
     navigator: { userAgent: 'fake' },
-    innerWidth: 1200,
-    innerHeight: 800,
+    innerWidth: options.width ?? 1200,
+    innerHeight: options.height ?? 800,
     addEventListener: (type, fn) => listeners[type]?.push(fn),
     removeEventListener: (type, fn) => { if (listeners[type]) listeners[type] = listeners[type].filter(f=>f!==fn); },
     Date,
@@ -438,6 +446,7 @@ function runHoverOnce(options) {
   for (const render of registered) renderers.push(render);
   flush();
 
+  const startupReads = pointReads;
   assert.ok(listeners.mousemove.length >= 1, '应注册 mousemove 监听');
   // 节流是 50ms, 这里只触发一次; 状态变化会经 setter 自动重渲染
   for (const fn of listeners.mousemove) fn({ clientX: 100, clientY: 100 });
@@ -446,6 +455,8 @@ function runHoverOnce(options) {
     elements,
     listeners,
     logs,
+    startupReads,
+    diagnostics: sandbox.__hoverGlossaryDiag__,
     cleanup() {
       for (const fn of pendingCleanups) fn();
     },
@@ -560,4 +571,35 @@ test('用例16: 侧栏、行尾空白不触发, 滚动关闭浮层', () => {
   run.listeners.scroll.forEach(fn=>fn());
   assert.equal(tipText(run),null);
   run.cleanup();
+});
+
+test('启动只检查 API 与词库规模，不采样或记录页面文字', () => {
+  const node = { nodeType: 3, data: 'PrivateMarker123' };
+  // 模拟字符在视口宽度的 50%、高度的 35%，与原来的自检采样点重叠。
+  const run = runHoverOnce({ element: { tagName: 'SPAN' }, outside: true, node, offset: 1, width: 200, height: 286 });
+  assert.equal(run.startupReads, 0);
+  assert.ok(run.diagnostics.index.includes(String(Object.keys(SEED_TABLE).length)));
+  assert.equal(run.diagnostics.hasCaretRangeFromPoint, true);
+  assert.ok(!JSON.stringify([run.logs, run.diagnostics]).includes(node.data));
+  run.cleanup();
+});
+
+test('新版聊天排除区和可编辑区内的子节点不触发悬停', () => {
+  for (const attrs of [{ 'data-text-interaction-exclude': '' }, { contenteditable: 'plaintext-only' },
+    { contenteditable: '' }, { contenteditable: 'true' }, { isContentEditable: true }]) {
+    const element = { tagName: 'DIV', isContentEditable: attrs.isContentEditable, getAttribute: name => attrs[name] ?? null };
+    const node = { nodeType: 3, data: 'JSON', parentElement: { tagName: 'SPAN', parentElement: element } };
+    const run = runHoverOnce({ element, node, offset: 2 });
+    assert.equal(tipText(run), null, JSON.stringify(attrs));
+    run.cleanup();
+  }
+});
+
+test('浏览器产物在复合词的分隔符和末段显示完整词条', () => {
+  for (const [data, glyph] of [['GLM-5.3-Flash', 5], ['torch_npu', 5], ['torch_npu', 8],
+    ['vllm-ascend', 4], ['vllm-ascend', 9], ['speculative decoding', 1]]) {
+    const run = runHoverOnce({ element: { tagName: 'CODE' }, node: { nodeType: 3, data }, glyph, offset: glyph + 1 });
+    assert.ok(tipText(run)?.includes(SEED_TABLE[data][0].text), data);
+    run.cleanup();
+  }
 });

@@ -88,8 +88,8 @@ window.__ModuleLoader__.load({
 
       // caret 的 offset 可能落在所见字符右侧, 因此左右两侧都试
       const candidates = [];
-      if (offset > 0 && isWordChar(data[offset - 1])) candidates.push(offset - 1);
-      if (offset < data.length && isWordChar(data[offset])) candidates.push(offset);
+      if (offset > 0 && isTokenCharAt(data, offset - 1)) candidates.push(offset - 1);
+      if (offset < data.length && isTokenCharAt(data, offset)) candidates.push(offset);
       for (const at of candidates) {
         // caret API 会把行尾空白也吸附到最近文字; 验证指针确实落在字符矩形内。
         const glyph = doc.createRange();
@@ -102,55 +102,31 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    /** 从命中元素向上走, 判断能否查询, 并记录原因 */
-    function classify(element) {
-      if (!element) return { ok: false, reason: 'no-element', chain: [] };
-      const chain = [];
+    /** 聊天行内仍可能有交互控件、编辑器或代码块的语言标签。 */
+    function isConversationText(element) {
       let current = element;
       let inConversation = false;
       while (current && current !== BROWSER.doc.body && current !== BROWSER.doc.documentElement) {
-        const tag = typeof current.tagName === 'string' ? current.tagName.toLowerCase() : '?';
-        let cls = '';
-        try {
-          cls = typeof current.className === 'string' ? current.className : '';
-        } catch (error) {
-          cls = '';
-        }
-        if (chain.length < 6) chain.push(tag + (cls ? '.' + cls.split(' ').filter(Boolean).slice(0, 2).join('.') : ''));
-        if (INTERACTIVE[tag]) return { ok: false, reason: 'inside-' + tag, chain };
-        if (current.getAttribute && current.getAttribute('contenteditable') === 'true') return { ok: false, reason: 'editable', chain };
-        const kind = current.getAttribute && current.getAttribute('data-chat-flow-kind');
+        const editable = current.getAttribute?.('contenteditable')?.toLowerCase();
+        if (INTERACTIVE[current.tagName?.toLowerCase()] || current.isContentEditable ||
+          editable === '' || editable === 'true' || editable === 'plaintext-only' ||
+          current.getAttribute?.('data-text-interaction-exclude') != null) return false;
+        const kind = current.getAttribute?.('data-chat-flow-kind');
         if (kind === 'user' || kind === 'assistant-step' || kind === 'steering') inConversation = true;
         current = current.parentElement;
       }
-      return { ok: inConversation, reason: inConversation ? 'conversation' : 'outside-conversation', chain };
+      return inConversation;
     }
 
-    /** 启动自检 */
+    /** 只报告能力与词库规模，不读取或记录视口中的文字。 */
     function selfCheck() {
-      const trace = {};
-      trace.index = INDEX.size + ' 词 / ' + INDEX.itemCount + ' 条';
-      trace.hasElementFromPoint = !!(BROWSER && BROWSER.doc.elementFromPoint);
-      trace.hasCaretRangeFromPoint = !!(BROWSER && BROWSER.doc.caretRangeFromPoint);
-      trace.hasCaretPositionFromPoint = !!(BROWSER && BROWSER.doc.caretPositionFromPoint);
-      if (BROWSER) {
-        const w = BROWSER.root.innerWidth || 0;
-        const h = BROWSER.root.innerHeight || 0;
-        const probe = charAtPoint(Math.round(w * 0.5), Math.round(h * 0.35));
-        trace.probe = probe
-          ? { ok: true, text: probe.text.slice(0, 24), at: probe.at, glyph: probe.text[probe.at] }
-          : { ok: false };
-        if (probe) {
-          const verdict = classify(probe.element);
-          trace.classify = { ok: verdict.ok, reason: verdict.reason, chain: verdict.chain.join(' < ') };
-          const token = tokenAt(probe.text, probe.at);
-          trace.token = token ? token.term : null;
-          trace.inLexicon = token ? INDEX.has(normalize(token.term)) : false;
-        }
-      }
-      if (typeof globalThis !== 'undefined') globalThis.__hoverGlossaryDiag__ = trace;
-      console.log('[hover-glossary] 自检 ' + JSON.stringify(trace));
-      return trace;
+      const { doc } = BROWSER;
+      globalThis.__hoverGlossaryDiag__ = {
+        index: INDEX.size + ' 词 / ' + INDEX.itemCount + ' 条',
+        hasElementFromPoint: typeof doc.elementFromPoint === 'function',
+        hasCaretRangeFromPoint: typeof doc.caretRangeFromPoint === 'function',
+        hasCaretPositionFromPoint: typeof doc.caretPositionFromPoint === 'function',
+      };
     }
 
     function GlossaryTip() {
@@ -227,12 +203,7 @@ window.__ModuleLoader__.load({
         const x = event.clientX;
         const y = event.clientY;
         const hit = charAtPoint(x, y);
-        if (!hit) {
-          hide();
-          return;
-        }
-        const verdict = classify(hit.element);
-        if (!verdict.ok) {
+        if (!hit || !isConversationText(hit.element)) {
           hide();
           return;
         }

@@ -1,8 +1,7 @@
 /**
  * hover-glossary / test/lexicon.test.mjs
  *
- * 五个用例覆盖: 1->N 多条目、最长词优先、大小写/标点/空白归一、
- * 光标定位(中英混排)、未收录词的兜底。
+ * 覆盖 1->N 多条目、最长词优先、归一化、光标定位与全词库悬停边界。
  *
  * 运行: node --test test/
  */
@@ -162,8 +161,6 @@ test('用例5: 真实正文里每个收录的词都能被光标命中, 且词库
   }
 
   // 用真实正文复刻端到端链路: 光标停在任何位置, 命中词必须覆盖光标
-  // 注意 CJK 没有分词边界, 连续汉字整段成一个 token: "即世卫组织" 里 "即" 会
-  // 成为该 token 的首字符, 因此收录词自然写作 "即 世卫组织" (或前面是标点/行首)。
   const full = [
     '我输入: 请解释 WHO 与 United Nations 的关系',
     '我输出: WHO 即 世卫组织, 也叫 世界卫生组织; DSH 的 Cordis 插件负责扩展。',
@@ -209,4 +206,41 @@ test('用例5: 真实正文里每个收录的词都能被光标命中, 且词库
 
   // 顺序稳定: 同样输入重复查询结果一致
   assert.deepEqual(lexicon.lookup('WHO'), lexicon.lookup('WHO'));
+});
+
+test('每个预置词均可从首词的任一位置命中完整释义和原文区间', () => {
+  const missed = new Set();
+  for (const term of Object.keys(SEED_TABLE)) {
+    const text = `即${term}示例`;
+    const first = term.split(' ')[0];
+    for (let i = 0; i < first.length; i++) {
+      const hit = lexicon.lookupAt(text, 1 + i);
+      if (hit.key !== normalize(term)) {
+        missed.add(term);
+        continue;
+      }
+      assert.deepEqual([hit.term, hit.start, hit.end], [term, 1, 1 + term.length]);
+      assert.deepEqual(hit.entries, lexicon.lookup(term));
+    }
+  }
+  assert.deepEqual([...missed], []);
+});
+
+test('标识符不能截取内部单词或退回短前缀，句末标点和中文不阻断匹配', () => {
+  for (const text of ['WHOLE', 'RAPID', 'API_key', 'not_API', '_API', 'API_', 'torch_npu_extra',
+    'xGLM-5.3-Flash', 'GLM-5.3-Flash2', 'vllm-ascendant', 'foo.API']) {
+    for (let i = 0; i < text.length; i++) {
+      assert.equal(lexicon.lookupAt(text, i).key, '', `${text} @ ${i}`);
+    }
+  }
+  const full = 'ＧＬＭ－５．３－Ｆｌａｓｈ';
+  const atEnd = lexicon.lookupAt(`（${full}）`, full.length);
+  assert.equal(atEnd.key, 'glm-5.3-flash');
+  assert.equal(atEnd.term, full);
+  assert.equal(lexicon.lookupAt('API.', 2).key, 'api');
+  assert.equal(lexicon.lookupAt('torch_npu', 9).key, 'torch_npu');
+  assert.equal(lexicon.lookupAt('disaggregated prefill', 16).key, 'prefill');
+  const long = '甲'.repeat(4000);
+  assert.equal(lexicon.lookupAt(`${long}GLM-5.3-Flash${long}`, long.length + 10).term, 'GLM-5.3-Flash');
+  assert.equal(lexicon.lookupAt(`${long}世界卫生组织`, long.length + 5).term, '世界卫生组织');
 });
